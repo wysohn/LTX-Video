@@ -33,6 +33,7 @@ from ltx_video.pipelines.pipeline_ltx_video import (
     LTXVideoPipeline,
     LTXMultiScalePipeline,
 )
+from ltx_video.pipelines.pipeline_ltx_video_batched import LTXVideoPipelineBatched
 from ltx_video.schedulers.rf import RectifiedFlowScheduler
 from ltx_video.utils.skip_layer_strategy import SkipLayerStrategy
 from ltx_video.models.autoencoders.latent_upsampler import LatentUpsampler
@@ -213,6 +214,7 @@ def create_ltx_video_pipeline(
     enhance_prompt: bool = False,
     prompt_enhancer_image_caption_model_name_or_path: Optional[str] = None,
     prompt_enhancer_llm_model_name_or_path: Optional[str] = None,
+    clazz=LTXVideoPipeline,
 ) -> LTXVideoPipeline:
     ckpt_path = Path(ckpt_path)
     assert os.path.exists(
@@ -286,7 +288,7 @@ def create_ltx_video_pipeline(
         "allowed_inference_steps": allowed_inference_steps,
     }
 
-    pipeline = LTXVideoPipeline(**submodel_dict)
+    pipeline = clazz(**submodel_dict)
     pipeline = pipeline.to(device)
     return pipeline
 
@@ -382,6 +384,81 @@ class InferenceConfig:
         default=None,
         metadata={
             "help": "List of frame indices where each conditioning item should be applied. Must match the number of conditioning items."
+        },
+    )
+
+
+@dataclass
+class InferenceConfigBatched:
+    prompts: List[str] = field(metadata={"help": "List of prompts for the generation"})
+
+    output_path: str = field(
+        default_factory=lambda: Path(
+            f"outputs/{datetime.today().strftime('%Y-%m-%d')}"
+        ),
+        metadata={"help": "Path to the folder to save the output videos"},
+    )
+
+    # Pipeline settings
+    pipeline_config: str = field(
+        default="configs/ltxv-13b-0.9.7-dev.yaml",
+        metadata={"help": "Path to the pipeline config file"},
+    )
+    seed: int = field(
+        default=171198, metadata={"help": "Random seed for the inference"}
+    )
+    height: int = field(
+        default=704, metadata={"help": "Height of the output video frames"}
+    )
+    width: int = field(
+        default=1216, metadata={"help": "Width of the output video frames"}
+    )
+    num_frames: int = field(
+        default=121,
+        metadata={"help": "Number of frames to generate in the output video"},
+    )
+    frame_rate: int = field(
+        default=30, metadata={"help": "Frame rate for the output video"}
+    )
+    offload_to_cpu: bool = field(
+        default=False, metadata={"help": "Offloading unnecessary computations to CPU."}
+    )
+    negative_prompts: Optional[List[str]] = field(
+        default=None,
+        metadata={
+            "help": "List of negative prompts for undesired features. Must match the number of prompts."
+        },
+    )
+
+    # Video-to-video arguments
+    input_media_paths: Optional[List[str]] = field(
+        default=None,
+        metadata={
+            "help": "List of paths to input videos (or images) to be modified using the video-to-video pipeline. Each path will be used as an input media item for the corresponding prompt."
+        },
+    )
+
+    # Conditioning
+    image_cond_noise_scale: float = field(
+        default=0.15,
+        metadata={"help": "Amount of noise to add to the conditioned image"},
+    )
+    conditioning_media_paths_list: Optional[List[List[str]]] = field(
+        default=None,
+        metadata={
+            "help": "List of lists of paths to conditioning media (images or videos). Each inner list corresponds to a prompt and contains paths for its conditioning items."
+        },
+    )
+    conditioning_strengths_list: Optional[List[List[float]]] = field(
+        default=None,
+        metadata={
+            "help": "List of lists of conditioning strengths (between 0 and 1) for each conditioning item. Each inner list corresponds to a prompt and must match the number of conditioning items for that prompt."
+        },
+    )
+    conditioning_start_frames_list: Optional[List[List[int]]] = field(
+        default=None,
+        metadata={
+            "help": "List of frame indices where each conditioning item should be applied. Must match the number of conditioning items for each prompt."
         },
     )
 
@@ -632,6 +709,233 @@ def infer(config: InferenceConfig):
                     video.append_data(frame)
 
         logger.warning(f"Output saved to {output_filename}")
+
+
+def infer_batched(config: InferenceConfigBatched):
+    pipeline_config = load_pipeline_config(config.pipeline_config)
+
+    ltxv_model_name_or_path = pipeline_config["checkpoint_path"]
+    if not os.path.isfile(ltxv_model_name_or_path):
+        ltxv_model_path = hf_hub_download(
+            repo_id="Lightricks/LTX-Video",
+            filename=ltxv_model_name_or_path,
+            repo_type="model",
+        )
+    else:
+        ltxv_model_path = ltxv_model_name_or_path
+
+    spatial_upscaler_model_name_or_path = pipeline_config.get(
+        "spatial_upscaler_model_path"
+    )
+    if spatial_upscaler_model_name_or_path and not os.path.isfile(
+        spatial_upscaler_model_name_or_path
+    ):
+        spatial_upscaler_model_path = hf_hub_download(
+            repo_id="Lightricks/LTX-Video",
+            filename=spatial_upscaler_model_name_or_path,
+            repo_type="model",
+        )
+    else:
+        spatial_upscaler_model_path = spatial_upscaler_model_name_or_path
+
+    conditioning_media_paths_list = config.conditioning_media_paths_list
+    conditioning_strengths_list = config.conditioning_strengths_list
+    conditioning_start_frames_list = config.conditioning_start_frames_list
+
+    # Validate conditioning arguments
+    if conditioning_media_paths_list:
+        # Use default strengths of 1.0
+        if not conditioning_strengths_list:
+            conditioning_strengths_list = [
+                [1.0] * len(conditioning_media_paths)
+                for conditioning_media_paths in conditioning_media_paths_list
+            ]
+        if not conditioning_start_frames_list:
+            raise ValueError(
+                "If `conditioning_media_paths` is provided, "
+                "`conditioning_start_frames` must also be provided"
+            )
+
+        if len(conditioning_media_paths_list) != len(conditioning_strengths_list):
+            raise ValueError(
+                "`conditioning_media_paths_list` and `conditioning_strengths_list` must have the same length"
+            )
+
+        if len(conditioning_media_paths_list) != len(conditioning_start_frames_list):
+            raise ValueError(
+                "`conditioning_media_paths_list` and `conditioning_start_frames_list` must have the same length"
+            )
+
+        if any(
+            len(conditioning_media_paths) != len(conditioning_strengths)
+            for conditioning_media_paths, conditioning_strengths in zip(
+                conditioning_media_paths_list, conditioning_strengths_list
+            )
+        ):
+            raise ValueError(
+                "Each inner list in `conditioning_media_paths_list` must have the same length as the corresponding inner list in `conditioning_strengths_list`"
+            )
+
+    seed_everething(config.seed)
+    if config.offload_to_cpu and not torch.cuda.is_available():
+        logger.warning(
+            "offload_to_cpu is set to True, but offloading will not occur since the model is already running on CPU."
+        )
+        offload_to_cpu = False
+    else:
+        offload_to_cpu = config.offload_to_cpu and get_total_gpu_memory() < 30
+
+    output_dir = (
+        Path(config.output_path)
+        if config.output_path
+        else Path(f"outputs/{datetime.today().strftime('%Y-%m-%d')}")
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Adjust dimensions to be divisible by 32 and num_frames to be (N * 8 + 1)
+    height_padded = ((config.height - 1) // 32 + 1) * 32
+    width_padded = ((config.width - 1) // 32 + 1) * 32
+    num_frames_padded = ((config.num_frames - 2) // 8 + 1) * 8 + 1
+
+    padding = calculate_padding(
+        config.height, config.width, height_padded, width_padded
+    )
+
+    logger.warning(
+        f"Padded dimensions: {height_padded}x{width_padded}x{num_frames_padded}"
+    )
+
+    device = get_device()
+
+    prompt_enhancement_words_threshold = pipeline_config[
+        "prompt_enhancement_words_threshold"
+    ]
+
+    # prompt_word_count = len(config.prompt.split())
+    # enhance_prompt = (
+    #     prompt_enhancement_words_threshold > 0
+    #     and prompt_word_count < prompt_enhancement_words_threshold
+    # )
+
+    # if prompt_enhancement_words_threshold > 0 and not enhance_prompt:
+    #     logger.info(
+    #         f"Prompt has {prompt_word_count} words, which exceeds the threshold of {prompt_enhancement_words_threshold}. Prompt enhancement disabled."
+    #     )
+
+    precision = pipeline_config["precision"]
+    text_encoder_model_name_or_path = pipeline_config["text_encoder_model_name_or_path"]
+    sampler = pipeline_config.get("sampler", None)
+    prompt_enhancer_image_caption_model_name_or_path = pipeline_config[
+        "prompt_enhancer_image_caption_model_name_or_path"
+    ]
+    prompt_enhancer_llm_model_name_or_path = pipeline_config[
+        "prompt_enhancer_llm_model_name_or_path"
+    ]
+
+    pipeline = create_ltx_video_pipeline(
+        ckpt_path=ltxv_model_path,
+        precision=precision,
+        text_encoder_model_name_or_path=text_encoder_model_name_or_path,
+        sampler=sampler,
+        device=device,
+        # enhance_prompt=enhance_prompt,
+        prompt_enhancer_image_caption_model_name_or_path=prompt_enhancer_image_caption_model_name_or_path,
+        prompt_enhancer_llm_model_name_or_path=prompt_enhancer_llm_model_name_or_path,
+        clazz=LTXVideoPipelineBatched,
+    )
+
+    if pipeline_config.get("pipeline_type", None) == "multi-scale":
+        if not spatial_upscaler_model_path:
+            raise ValueError(
+                "spatial upscaler model path is missing from pipeline config file and is required for multi-scale rendering"
+            )
+        latent_upsampler = create_latent_upsampler(
+            spatial_upscaler_model_path, pipeline.device
+        )
+        pipeline = LTXMultiScalePipeline(pipeline, latent_upsampler=latent_upsampler)
+
+    media_items = [None] * len(config.prompts)
+    for i, prompt in enumerate(config.prompts):
+        input_media_path = (
+            config.input_media_paths[i] if config.input_media_paths else None
+        )
+        if input_media_path:
+            media_items[i] = load_media_file(
+                media_path=input_media_path,
+                height=config.height,
+                width=config.width,
+                max_frames=num_frames_padded,
+                padding=padding,
+            )
+        else:
+            # Make it all or nothing since it wouldn't make sense to have some prompts with media and some without
+            media_items = None
+            break
+
+    conditioning_items_list = [
+        prepare_conditioning(
+            conditioning_media_paths=conditioning_media_paths,
+            conditioning_strengths=conditioning_strengths,
+            conditioning_start_frames=conditioning_start_frames,
+            height=config.height,
+            width=config.width,
+            num_frames=config.num_frames,
+            padding=padding,
+            pipeline=pipeline,
+        )
+        for conditioning_media_paths, conditioning_strengths, conditioning_start_frames in zip(
+            conditioning_media_paths_list or [[]] * len(config.prompts),
+            conditioning_strengths_list or [[]] * len(config.prompts),
+            conditioning_start_frames_list or [[]] * len(config.prompts),
+        )
+    ]
+
+    stg_mode = pipeline_config.get("stg_mode", "attention_values")
+    del pipeline_config["stg_mode"]
+    if stg_mode.lower() == "stg_av" or stg_mode.lower() == "attention_values":
+        skip_layer_strategy = SkipLayerStrategy.AttentionValues
+    elif stg_mode.lower() == "stg_as" or stg_mode.lower() == "attention_skip":
+        skip_layer_strategy = SkipLayerStrategy.AttentionSkip
+    elif stg_mode.lower() == "stg_r" or stg_mode.lower() == "residual":
+        skip_layer_strategy = SkipLayerStrategy.Residual
+    elif stg_mode.lower() == "stg_t" or stg_mode.lower() == "transformer_block":
+        skip_layer_strategy = SkipLayerStrategy.TransformerBlock
+    else:
+        raise ValueError(f"Invalid spatiotemporal guidance mode: {stg_mode}")
+
+    # Prepare input for the pipeline
+    sample = {
+        "prompt": config.prompts,
+        "prompt_attention_mask": None,
+        "negative_prompt": config.negative_prompts,
+        "negative_prompt_attention_mask": None,
+    }
+
+    generator = torch.Generator(device=device).manual_seed(config.seed)
+
+    images = pipeline(
+        **pipeline_config,
+        skip_layer_strategy=skip_layer_strategy,
+        generator=generator,
+        output_type="pt",
+        callback_on_step_end=None,
+        height=height_padded,
+        width=width_padded,
+        num_frames=num_frames_padded,
+        frame_rate=config.frame_rate,
+        **sample,
+        media_items=media_items,
+        conditioning_items_list=conditioning_items_list,
+        is_video=True,
+        vae_per_channel_normalize=True,
+        image_cond_noise_scale=config.image_cond_noise_scale,
+        mixed_precision=(precision == "mixed_precision"),
+        offload_to_cpu=offload_to_cpu,
+        device=device,
+        # enhance_prompt=enhance_prompt,
+    ).images
+
+    print(images.shape)
 
 
 def prepare_conditioning(
