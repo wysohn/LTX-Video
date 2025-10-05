@@ -207,6 +207,7 @@ def create_transformer(ckpt_path: str, precision: str) -> Transformer3DModel:
 
 def create_ltx_video_pipeline(
     ckpt_path: str,
+    vae,
     precision: str,
     text_encoder_model_name_or_path: str,
     sampler: Optional[str] = None,
@@ -227,7 +228,6 @@ def create_ltx_video_pipeline(
         configs = json.loads(config_str)
         allowed_inference_steps = configs.get("allowed_inference_steps", None)
 
-    vae = CausalVideoAutoencoder.from_pretrained(ckpt_path)
     transformer = create_transformer(ckpt_path, precision)
 
     # Use constructor if sampler is specified, otherwise use from_pretrained
@@ -247,7 +247,6 @@ def create_ltx_video_pipeline(
     )
 
     transformer = transformer.to(device)
-    vae = vae.to(device)
     text_encoder = text_encoder.to(device)
 
     if enhance_prompt:
@@ -270,7 +269,6 @@ def create_ltx_video_pipeline(
         prompt_enhancer_llm_model = None
         prompt_enhancer_llm_tokenizer = None
 
-    vae = vae.to(torch.bfloat16)
     text_encoder = text_encoder.to(torch.bfloat16)
 
     # Use submodels for the pipeline
@@ -289,7 +287,7 @@ def create_ltx_video_pipeline(
     }
 
     pipeline = clazz(**submodel_dict)
-    pipeline = pipeline.to(device)
+    # pipeline = pipeline.to(device)
     return pipeline
 
 
@@ -574,8 +572,13 @@ def infer(config: InferenceConfig):
         "prompt_enhancer_llm_model_name_or_path"
     ]
 
+    vae = CausalVideoAutoencoder.from_pretrained(ltxv_model_path)
+    vae = vae.to(device)
+    vae = vae.to(torch.bfloat16)
+
     pipeline = create_ltx_video_pipeline(
         ckpt_path=ltxv_model_path,
+        vae=vae,
         precision=precision,
         text_encoder_model_name_or_path=text_encoder_model_name_or_path,
         sampler=sampler,
@@ -832,8 +835,13 @@ def infer_batched(config: InferenceConfigBatched):
         "prompt_enhancer_llm_model_name_or_path"
     ]
 
+    vae = CausalVideoAutoencoder.from_pretrained(ltxv_model_path)
+    # vae = vae.to(device)
+    # vae = vae.to(torch.bfloat16)
+
     pipeline = create_ltx_video_pipeline(
         ckpt_path=ltxv_model_path,
+        vae=vae,
         precision=precision,
         text_encoder_model_name_or_path=text_encoder_model_name_or_path,
         sampler=sampler,
@@ -935,7 +943,50 @@ def infer_batched(config: InferenceConfigBatched):
         # enhance_prompt=enhance_prompt,
     ).images
 
-    print(images.shape)
+    # Crop the padded images to the desired resolution and number of frames
+    (pad_left, pad_right, pad_top, pad_bottom) = padding
+    pad_bottom = -pad_bottom
+    pad_right = -pad_right
+    if pad_bottom == 0:
+        pad_bottom = images.shape[3]
+    if pad_right == 0:
+        pad_right = images.shape[4]
+    images = images[:, :, : config.num_frames, pad_top:pad_bottom, pad_left:pad_right]
+
+    for i in range(images.shape[0]):
+        # Gathering from B, C, F, H, W to C, F, H, W and then permuting to F, H, W, C
+        video_np = images[i].permute(1, 2, 3, 0).cpu().float().numpy()
+        # Unnormalizing images to [0, 255] range
+        video_np = (video_np * 255).astype(np.uint8)
+        fps = config.frame_rate
+        height, width = video_np.shape[1:3]
+        # In case a single image is generated
+        if video_np.shape[0] == 1:
+            output_filename = get_unique_filename(
+                f"image_output_{i}",
+                ".png",
+                prompt=config.prompts[i],
+                seed=config.seed,
+                resolution=(height, width, config.num_frames),
+                dir=output_dir,
+            )
+            imageio.imwrite(output_filename, video_np[0])
+        else:
+            output_filename = get_unique_filename(
+                f"video_output_{i}",
+                ".mp4",
+                prompt=config.prompts[i],
+                seed=config.seed,
+                resolution=(height, width, config.num_frames),
+                dir=output_dir,
+            )
+
+            # Write video
+            with imageio.get_writer(output_filename, fps=fps) as video:
+                for frame in video_np:
+                    video.append_data(frame)
+
+        logger.warning(f"Output saved to {output_filename}")
 
 
 def prepare_conditioning(
